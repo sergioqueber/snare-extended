@@ -89,3 +89,24 @@ In order to run the tests and receive a test coverage report, we recommend runni
     you are running the latest version
 
 ```
+## Prepared read-only sites
+
+Set `SNARE_PROFILE` to a JSON manifest when deploying a small, read-only snapshot. For example:
+
+```json
+{
+  "type": "snapshot-v1",
+  "routes": {"/": "/index.html", "/notes": "/notes"},
+  "not_found": "/status_404"
+}
+```
+
+Values reference entries in the selected page directory's meta.json. SNARE reads the listed files at startup and serves the prepared bytes on GET and HEAD. Unknown paths use the configured 404 page. Other methods on an existing route return 405. Deploy edited files by restarting the web process. Budget memory for the total size of the selected resources.
+
+Each request still submits an event to TANNER with the route's status. The extended backend recognizes the read-only profile. SNARE reuses its backend HTTP client across requests and gives each browser the session cookie returned by TANNER.
+
+### Publishing prepared editions
+
+An optional `releases` array lists subsequent editions in publication order. Each entry supplies a `directory` relative to the manifest and a `routes` map pointing to entries in that directory's meta.json. Each edition inherits previous routes. Override the moving URLs and add a new permanent URL for the new release. Omit earlier permanent URLs from the overrides to preserve their content.
+
+Supply an `edition_file` path for a multi-edition profile. An absent file selects edition 1. The publisher advances the site by atomically replacing the file with the next edition number. SNARE samples this number once per request and attaches it to the TANNER event. The number describes the active site edition even for requests to older bookmarks. Prepared assets are loaded at startup, so the memory budget includes all configured editions. The lab stores the marker on tmpfs for process-restart experiments.

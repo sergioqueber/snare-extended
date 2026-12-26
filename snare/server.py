@@ -1,4 +1,7 @@
 import logging
+import os
+
+from snare.profile import SnapshotProfile
 import aiohttp
 import aiohttp_jinja2
 import jinja2
@@ -14,6 +17,8 @@ class HttpRequestHandler:
     def __init__(self, meta, run_args, snare_uuid, debug=False, keep_alive=75, **kwargs):
         self.run_args = run_args
         self.dir = run_args.full_page_path
+        profile = os.environ.get("SNARE_PROFILE")
+        self.profile = SnapshotProfile(profile, meta, self.dir) if profile else None
         self.meta = meta
         self.snare_uuid = snare_uuid
         self.logger = logging.getLogger(__name__)
@@ -37,8 +42,13 @@ class HttpRequestHandler:
 
     async def handle_request(self, request):
         self.logger.info("Request path: {0}".format(request.path_qs))
-        data = self.tanner_handler.create_data(request, 200)
-        if request.method == "POST":
+        edition = self.profile.active_edition() if self.profile else None
+        prepared = self.profile.resolve(request.path, request.method, edition) if self.profile else None
+        data = self.tanner_handler.create_data(request, prepared[2] if prepared else 200)
+        if prepared:
+            data["application_profile"] = "snapshot-v1"
+            data["publication_edition"] = edition
+        if request.method == "POST" and not prepared:
             post_data = await request.post()
             self.logger.info("POST data:")
             for key, val in post_data.items():
@@ -52,7 +62,7 @@ class HttpRequestHandler:
         if self.run_args.slurp_enabled:
             await self.submit_slurp(request.path_qs)
 
-        content, headers, status_code = await self.tanner_handler.parse_tanner_response(
+        content, headers, status_code = prepared or await self.tanner_handler.parse_tanner_response(
             request.path_qs, event_result["response"]["message"]["detection"]
         )
 
@@ -67,7 +77,7 @@ class HttpRequestHandler:
         if event_result is not None and "sess_uuid" in event_result["response"]["message"]:
             cur_sess_id = event_result["response"]["message"]["sess_uuid"]
             if previous_sess_uuid is None or not previous_sess_uuid.strip() or previous_sess_uuid != cur_sess_id:
-                headers.add("Set-Cookie", "sess_uuid=" + cur_sess_id)
+                headers.add("Set-Cookie", "sess_uuid=" + cur_sess_id + "; Path=/; HttpOnly")
 
         return web.Response(body=content, status=status_code, headers=headers)
 
@@ -80,7 +90,13 @@ class HttpRequestHandler:
             headers=self.meta["/status_404"].get("headers", []),
             server_header=self.run_args.server_header,
         )
-        middleware.setup_middlewares(app)
+        if not self.profile:
+            middleware.setup_middlewares(app)
+
+        async def close_client(app):
+            await self.tanner_handler.close()
+
+        app.on_cleanup.append(close_client)
 
         self.runner = web.AppRunner(app)
         await self.runner.setup()
