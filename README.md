@@ -103,10 +103,31 @@ Set `SNARE_PROFILE` to a JSON manifest when deploying a small, read-only snapsho
 
 Values reference entries in the selected page directory's meta.json. SNARE reads the listed files at startup and serves the prepared bytes on GET and HEAD. Unknown paths use the configured 404 page. Other methods on an existing route return 405. Deploy edited files by restarting the web process. Budget memory for the total size of the selected resources.
 
-Each request still submits an event to TANNER with the route's status. The extended backend recognizes the read-only profile. SNARE reuses its backend HTTP client across requests and gives each browser the session cookie returned by TANNER.
+SNARE validates the visitor cookie locally and commits profile events to a SQLite outbox under its sensor directory before replying. One background sender reuses the backend HTTP client, retries after outages, and removes an event after extended TANNER acknowledges its ID. Delivery is at least once. The outbox admits up to 10,000 pending events. Exhausted capacity or unavailable local storage yields 503. SNARE stores the reading list and 75-second idle deadline on the visitor row. A request renews the cookie and commits the selection and its observation in one transaction.
 
 ### Publishing prepared editions
 
 An optional `releases` array lists subsequent editions in publication order. Each entry supplies a `directory` relative to the manifest and a `routes` map pointing to entries in that directory's meta.json. Each edition inherits previous routes. Override the moving URLs and add a new permanent URL for the new release. Omit earlier permanent URLs from the overrides to preserve their content.
 
 Supply an `edition_file` path for a multi-edition profile. An absent file selects edition 1. The publisher advances the site by atomically replacing the file with the next edition number. SNARE samples this number once per request and attaches it to the TANNER event. The number describes the active site edition even for requests to older bookmarks. Prepared assets are loaded at startup, so the memory budget includes all configured editions. The lab stores the marker on tmpfs for process-restart experiments.
+
+### Session routes
+
+A snapshot manifest can declare a separate session route. Its path must be distinct from every prepared resource.
+
+```json
+"session_routes": {
+  "/reading-list/current": {
+    "handler": "saved-edition",
+    "methods": ["GET", "HEAD", "POST", "DELETE"]
+  }
+}
+```
+
+POST saves the active edition for the current SNARE visitor. GET returns JSON containing saved_edition (initially null), and DELETE clears it. Upgrading an existing sensor database starts a fresh visitor session for each client and preserves pending events. For profiled errors, an optional errors object maps numeric HTTP status strings to base metadata keys, for example {"503": "/unavailable.html"}. The configured not_found resource supplies the default 404.
+
+Prepared resource bodies across editions and error pages share a configurable max_asset_bytes startup budget (default 32 MiB). Size the budget for the full publication history loaded by one sensor. Route metadata and Python object overhead are additional.
+
+The publication manifest can declare an emulated_routes entry such as
+`"/release-notes/preview": {"handler": "text-preview", "emulators": ["xss"]}`.
+GET and HEAD on that path obtain a typed preview from extended TANNER's /decision endpoint. SNARE renders the result as JSON with the current publication and saved edition. Both services must load the same manifest. A decision failure returns 503 and is recorded as an observation.

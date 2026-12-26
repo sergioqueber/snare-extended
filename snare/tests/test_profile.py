@@ -51,3 +51,16 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(sensor.resolve("/releases/1", "GET")[0], b"first")
             state.unlink()
             self.assertEqual(profile.resolve("/", "GET")[0], b"first")
+
+    def test_session_route_enforces_declared_methods(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "missing").write_text("missing")
+            config = {"type": "snapshot-v1", "routes": {}, "not_found": "missing",
+                      "session_routes": {"/saved": {"handler": "saved-edition", "methods": ["GET"]}}}
+            manifest = root / "profile.json"
+            manifest.write_text(json.dumps(config))
+            profile = SnapshotProfile(manifest, {"missing": {"hash": "missing"}}, root)
+            self.assertEqual(profile.resolve("/saved", "GET")[1]["Cache-Control"], "no-store")
+            _, headers, status = profile.resolve("/saved", "DELETE")
+            self.assertEqual((headers["Allow"], status), ("GET", 405))

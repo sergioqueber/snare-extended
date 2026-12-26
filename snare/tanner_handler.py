@@ -46,15 +46,19 @@ class TannerHandler:
                 data["cookies"] = dict(request.cookies)
         return data
 
-    async def submit_data(self, data):
+    async def submit_data(self, data, strict=False, endpoint="event"):
         if self.client is None:
             self.client = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
         response = await self.client.post(
-            "http://{0}:8090/event".format(self.run_args.tanner), json=data, timeout=10.0
+            "http://{0}:8090/{1}".format(self.run_args.tanner, endpoint), json=data, timeout=10.0
         )
         try:
+            if strict:
+                response.raise_for_status()
             return await response.json()
         except (json.decoder.JSONDecodeError, aiohttp.client_exceptions.ContentTypeError) as error:
+            if strict:
+                raise
             self.logger.error("Error submitting data: %s %s", error, data)
             return {"response": {"message": {"detection": {"name": "index", "type": 1}}}}
         finally:
