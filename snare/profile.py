@@ -10,6 +10,9 @@ class SnapshotProfile:
         config = json.loads(Path(filename).read_text())
         if config["type"] != "snapshot-v1":
             raise ValueError("Unsupported SNARE profile type")
+        self.session_start = config.get("session_start", "first-request")
+        if self.session_start not in ("first-request", "session-route"):
+            raise ValueError("Unsupported profile session_start policy")
         root = Path(directory).resolve()
         self.max_asset_bytes = config.get("max_asset_bytes", 32 * 1024 * 1024)
         if type(self.max_asset_bytes) is not int or self.max_asset_bytes <= 0:

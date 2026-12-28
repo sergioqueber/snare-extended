@@ -12,7 +12,8 @@ import aiohttp
 class ProfileEvents:
     IDLE_SECONDS = 75
 
-    def __init__(self, path, submit):
+    def __init__(self, path, submit, session_start="first-request"):
+        self.session_start = session_start
         self.db = sqlite3.connect(path)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -38,14 +39,18 @@ class ProfileEvents:
                 raise BufferError("Profile event backlog is full")
             self.db.execute("DELETE FROM visitors WHERE expires <= ?", (now,))
             expires = now + self.IDLE_SECONDS
-            visitor = cookie
-            if not self.db.execute("UPDATE visitors SET expires=? WHERE token=?", (expires, cookie)).rowcount:
+            visitor = None
+            if cookie and self.db.execute("UPDATE visitors SET expires=? WHERE token=?", (expires, cookie)).rowcount:
+                visitor = cookie
+            elif action is not None or self.session_start == "first-request":
                 visitor = str(uuid4())
                 self.db.execute("INSERT INTO visitors(token, expires) VALUES (?, ?)", (visitor, expires))
 
             saved = None
             event = dict(data, profile_visitor=visitor, session_authority="snare",
                          observed_at=now, event_id=str(uuid4()))
+            if visitor is None:
+                event["anonymous"] = True
             if action == "saved-edition":
                 method = data["method"]
                 if method in ("POST", "DELETE"):
@@ -53,7 +58,7 @@ class ProfileEvents:
                     self.db.execute("UPDATE visitors SET saved_edition=? WHERE token=?", (value, visitor))
                 saved = self.db.execute("SELECT saved_edition FROM visitors WHERE token=?", (visitor,)).fetchone()[0]
                 event.update(observed_action=action, saved_edition=saved)
-            elif "selected_emulator" in data:
+            elif visitor is not None and "selected_emulator" in data:
                 saved = self.db.execute("SELECT saved_edition FROM visitors WHERE token=?", (visitor,)).fetchone()[0]
                 event.update(saved_edition=saved)
             elif action is not None:

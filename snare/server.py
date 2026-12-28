@@ -154,7 +154,8 @@ class HttpRequestHandler:
         if self.profile:
             directory = os.path.join(self.run_args.path, "snare", "profile-state")
             os.makedirs(directory, mode=0o700, exist_ok=True)
-            self.events = ProfileEvents(os.path.join(directory, "events.sqlite"), self.tanner_handler.submit_data)
+            self.events = ProfileEvents(os.path.join(directory, "events.sqlite"), self.tanner_handler.submit_data,
+                                        session_start=self.profile.session_start)
 
         async def close_client(app):
             if self.profile:
