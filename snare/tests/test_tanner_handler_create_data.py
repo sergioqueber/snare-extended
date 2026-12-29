@@ -69,7 +69,7 @@ class TestCreateData(unittest.TestCase):
             "uuid": "9c10172f-7ce2-4fb4-b1c6-abc70141db56",
             "peer": {"ip": "test_ip", "port": "test_port"},
             "status": "test_status",
-            "cookies": {"sess_uuid": "prev_test_uuid", " test_cookie": "test"},
+            "cookies": {"sess_uuid": "prev_test_uuid", "test_cookie": "test"},
         }
 
     def test_create_data(self):

@@ -192,7 +192,8 @@ if __name__ == '__main__':
     else:
         snare_helpers.add_meta_tag(args.page_dir, meta_info[args.index_page]['hash'], config, base_path)
     loop = asyncio.get_event_loop()
-    loop.run_until_complete(check_tanner())
+    if not os.environ.get("SNARE_PROFILE"):
+        loop.run_until_complete(check_tanner())
 
     pool = ProcessPoolExecutor(max_workers=multiprocessing.cpu_count())
     compare_version_fut = None
@@ -209,6 +210,11 @@ if __name__ == '__main__':
     try:
         loop.run_until_complete(app.start())
         if os.getuid() == 0:
+            if app.profile:
+                state_dir = os.path.join(base_path, 'profile-state')
+                nobody = pwd.getpwnam('nobody')
+                os.chown(state_dir, nobody.pw_uid, nobody.pw_gid)
+                os.chown(os.path.join(state_dir, 'events.sqlite'), nobody.pw_uid, nobody.pw_gid)
             drop_privileges()
         loop.run_forever()
     except (KeyboardInterrupt, TypeError) as e:

@@ -12,6 +12,7 @@ from snare.html_handler import HtmlHandler
 
 class TannerHandler:
     def __init__(self, run_args, meta, snare_uuid):
+        self.client = None
         self.run_args = run_args
         self.meta = meta
         self.dir = run_args.full_page_path
@@ -41,46 +42,32 @@ class TannerHandler:
             data["method"] = request.method
             data["headers"] = header
             data["path"] = request.path_qs
-            if "Cookie" in header:
-                data["cookies"] = {cookie.split("=")[0]: cookie.split("=")[1] for cookie in header["Cookie"].split(";")}
+            if request.cookies:
+                data["cookies"] = dict(request.cookies)
         return data
 
-    async def submit_data(self, data):
-        event_result = None
+    async def submit_data(self, data, strict=False, endpoint="event"):
+        if self.client is None:
+            self.client = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+        response = await self.client.post(
+            "http://{0}:8090/{1}".format(self.run_args.tanner, endpoint), json=data, timeout=10.0
+        )
         try:
-            async with aiohttp.ClientSession() as session:
-                r = await session.post(
-                    "http://{0}:8090/event".format(self.run_args.tanner),
-                    json=data,
-                    timeout=10.0,
-                )
-                try:
-                    event_result = await r.json()
-                except (
-                    json.decoder.JSONDecodeError,
-                    aiohttp.client_exceptions.ContentTypeError,
-                ) as e:
-                    self.logger.error("Error submitting data: {} {}".format(e, data))
-                    event_result = {
-                        "version": "0.6.0",
-                        "response": {
-                            "message": {
-                                "detection": {
-                                    "name": "index",
-                                    "order": 1,
-                                    "type": 1,
-                                    "version": "0.6.0",
-                                },
-                                "sess_uuid": data["uuid"],
-                            }
-                        },
-                    }
-                finally:
-                    await r.release()
-        except Exception as e:
-            self.logger.exception("Exception: %s", e)
-            raise e
-        return event_result
+            if strict:
+                response.raise_for_status()
+            return await response.json()
+        except (json.decoder.JSONDecodeError, aiohttp.client_exceptions.ContentTypeError) as error:
+            if strict:
+                raise
+            self.logger.error("Error submitting data: %s %s", error, data)
+            return {"response": {"message": {"detection": {"name": "index", "type": 1}}}}
+        finally:
+            response.release()
+
+    async def close(self):
+        if self.client is not None:
+            await self.client.close()
+            self.client = None
 
     async def parse_tanner_response(self, requested_name, detection):
         content = None
