@@ -64,6 +64,20 @@ class TannerHandler:
         finally:
             response.release()
 
+    async def profile_decision(self, data, route):
+        decision = await self.submit_data(data, strict=True, endpoint="decision")
+        if (not isinstance(decision, dict) or decision.get("handler") != route["handler"]
+                or "emulator" not in decision
+                or (decision["emulator"] is not None and decision["emulator"] not in route["emulators"])):
+            raise ValueError("Invalid profiled decision")
+        body = decision.get("body")
+        if body is None and route["handler"] == "text-preview" and isinstance(decision.get("text"), str):
+            # Older backends returned the preview text directly.
+            body = {"text": decision["text"]}
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object from the profiled handler")
+        return body, decision["emulator"]
+
     async def close(self):
         if self.client is not None:
             await self.client.close()

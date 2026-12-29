@@ -105,6 +105,12 @@ Values reference entries in the selected page directory's meta.json. SNARE reads
 
 SNARE validates the visitor cookie locally and commits profile events to a SQLite outbox under its sensor directory before replying. One background sender reuses the backend HTTP client, retries after outages, and removes an event after extended TANNER acknowledges its ID. Delivery is at least once. The outbox admits up to 10,000 pending events. Exhausted capacity or unavailable local storage yields 503. SNARE stores the reading list and 75-second idle deadline on the visitor row. Existing visitors renew the cookie on admitted requests. The session_start manifest option defaults to first-request for older profiles. With session-route, the first admitted session action creates the visitor. Public reads by a fresh browser generate anonymous observations.
 
+### Application handlers and clone fallback
+
+The optional `application` field selects `publication` (the default for existing snapshot-v1 manifests) or `static`. The latter serves cloned resources without edition metadata. Registered application operations receive their own state namespace inside SNARE's local transaction. The sensor limits the combined serialized application state to 4096 bytes per visitor. Exceeding that limit rolls back the operation and its event and returns 503. Remote decisions complete before the transaction begins.
+
+Set `"fallback": "clone"` to serve undeclared GET and HEAD paths indexed in the base clone's meta.json. The default `not-found` keeps the closed route table. The sensor prepares fallback resources under the same byte budget and response-header policy as declared resources. Paths declared in any edition stay reserved, even before publication. Declared method restrictions take precedence. List any additional indexed paths to withhold in `hidden_routes`. Error fixtures are excluded from fallback. Files outside the index cannot be requested through fallback.
+
 ### Publishing prepared editions
 
 An optional `releases` array lists subsequent editions in publication order. Each entry supplies a `directory` relative to the manifest and a `routes` map pointing to entries in that directory's meta.json. Each edition inherits previous routes. Override the moving URLs and add a new permanent URL for the new release. Omit earlier permanent URLs from the overrides to preserve their content.
@@ -124,7 +130,7 @@ A snapshot manifest can declare a separate session route. Its path must be disti
 }
 ```
 
-POST saves the active edition for the current SNARE visitor. GET returns JSON containing saved_edition (initially null), and DELETE clears it. Upgrading an existing sensor database starts a fresh visitor session for each client and preserves pending events. For profiled errors, an optional errors object maps numeric HTTP status strings to base metadata keys, for example {"503": "/unavailable.html"}. The configured not_found resource supplies the default 404.
+POST saves the active edition for the current SNARE visitor. GET returns JSON containing saved_edition (initially null), and DELETE clears it. Upgrading a database with locally saved editions migrates the selection into the reading-list state namespace and preserves visitor IDs, expiry deadlines and pending events. For profiled errors, an optional errors object maps numeric HTTP status strings to base metadata keys, for example {"503": "/unavailable.html"}. The configured not_found resource supplies the default 404.
 
 Prepared resource bodies across editions and error pages share a configurable max_asset_bytes startup budget (default 32 MiB). Size the budget for the full publication history loaded by one sensor. Route metadata and Python object overhead are additional.
 

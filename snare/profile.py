@@ -4,6 +4,8 @@ from pathlib import Path
 
 from multidict import CIMultiDict
 
+from snare.profile_applications import APPLICATIONS
+
 
 class SnapshotProfile:
     def __init__(self, filename, metadata, directory):
@@ -18,42 +20,29 @@ class SnapshotProfile:
         if type(self.max_asset_bytes) is not int or self.max_asset_bytes <= 0:
             raise ValueError("max_asset_bytes must be a positive integer")
         self.asset_bytes = 0
-        self.routes = {}
-        assets = {}
-        for route, key in config["routes"].items():
-            if not route.startswith("/") or "?" in route:
-                raise ValueError("Expected an absolute route path")
-            if key not in assets:
-                assets[key] = self.load(root, metadata[key])
-            self.routes[route] = assets[key]
-        # Later editions replace only explicitly listed routes. Older permanent
-        # links keep referencing the bytes prepared for their original edition.
-        self.editions = [self.routes]
-        for release in config.get("releases", []):
-            bundle = (Path(filename).parent / release["directory"]).resolve()
-            entries = json.loads((bundle / "meta.json").read_text())
-            routes = self.editions[-1].copy()
-            prepared = {}
-            for route, key in release["routes"].items():
-                if not route.startswith("/") or "?" in route:
-                    raise ValueError("Expected an absolute release route")
-                if key not in prepared:
-                    prepared[key] = self.load(bundle, entries[key])
-                routes[route] = prepared[key]
-            self.editions.append(routes)
-        self.state = Path(config["edition_file"]) if len(self.editions) > 1 else None
+        self._assets = {}
+        self.fallback = config.get("fallback", "not-found")
+        if self.fallback not in ("not-found", "clone"):
+            raise ValueError("Unsupported profile fallback")
+        application = config.get("application", "publication")
+        if application not in APPLICATIONS:
+            raise ValueError("Unknown profile application")
+        if application == "static" and ("edition_file" in config or config.get("releases")):
+            raise ValueError("Static application does not support publication releases")
+        routes = self.prepare_routes(root, metadata, config["routes"])
+        self.application = APPLICATIONS[application](config, Path(filename), routes, self.prepare_routes)
         self.actions = config.get("session_routes", {})
         for path, spec in self.actions.items():
-            if not path.startswith("/") or "?" in path or any(path in routes for routes in self.editions):
+            if not self.public_path(path) or path in self.application.reserved:
                 raise ValueError("Invalid or conflicting session route: " + path)
             methods = spec["methods"]
-            if (spec["handler"] != "saved-edition" or not isinstance(methods, list)
-                    or not methods or not set(methods) <= {"GET", "HEAD", "POST", "DELETE"}):
+            if (spec["handler"] not in self.application.handlers or not isinstance(methods, list)
+                    or not methods or not set(methods) <= self.application.handlers[spec["handler"]][0]):
                 raise ValueError("Unsupported session route configuration")
         self.emulated = config.get("emulated_routes", {})
         for path, spec in self.emulated.items():
-            if (not path.startswith("/") or "?" in path or path in self.actions
-                    or any(path in routes for routes in self.editions)
+            if (not self.public_path(path) or path in self.actions
+                    or path in self.application.reserved
                     or not isinstance(spec, dict) or not isinstance(spec.get("handler"), str)
                     or not spec["handler"]):
                 raise ValueError("Invalid emulated route: " + path)
@@ -62,9 +51,36 @@ class SnapshotProfile:
                 if (not isinstance(values, list) or (key == "methods" and not values)
                         or any(not isinstance(v, str) or not v for v in values)):
                     raise ValueError("Invalid " + key + " for " + path)
-        self.errors = {404: self.load(root, metadata[config["not_found"]])}
-        for status, key in config.get("errors", {}).items():
-            self.errors[int(status)] = self.load(root, metadata[key])
+        errors = {404: config["not_found"]}
+        errors.update({int(status): key for status, key in config.get("errors", {}).items()})
+        self.errors = {status: self.asset(root, metadata, key) for status, key in errors.items()}
+        hidden = config.get("hidden_routes", [])
+        if not isinstance(hidden, list) or not all(self.public_path(path) for path in hidden):
+            raise ValueError("Invalid hidden_routes")
+        declared = self.application.reserved | set(self.actions) | set(self.emulated)
+        if declared.intersection(hidden):
+            raise ValueError("A hidden route cannot also be declared")
+        self.clone = {}
+        if self.fallback == "clone":
+            excluded = declared | set(hidden) | set(errors.values()) | {"/status_404"}
+            self.clone = {path: self.asset(root, metadata, path) for path in metadata
+                          if self.public_path(path) and path not in excluded}
+
+    @staticmethod
+    def public_path(path):
+        return (isinstance(path, str) and path.startswith("/") and not path.startswith("//")
+                and "?" not in path and "#" not in path and not {".", ".."}.intersection(path.split("/")))
+
+    def asset(self, root, entries, key):
+        identity = (root, key)
+        if identity not in self._assets:
+            self._assets[identity] = self.load(root, entries[key])
+        return self._assets[identity]
+
+    def prepare_routes(self, root, entries, mapping):
+        if not all(self.public_path(path) for path in mapping):
+            raise ValueError("Expected an absolute route path")
+        return {path: self.asset(root, entries, key) for path, key in mapping.items()}
 
     def error(self, status, allow=None):
         messages = {405: b"Method not allowed", 500: b"Internal server error",
@@ -99,19 +115,8 @@ class SnapshotProfile:
         self.asset_bytes += len(body)
         return body, headers
 
-    def active_edition(self):
-        if self.state is None:
-            return 1
-        try:
-            edition = int(self.state.read_text())
-        except FileNotFoundError:
-            return 1
-        if not 1 <= edition <= len(self.editions):
-            raise ValueError("Publication state refers to an unavailable edition")
-        return edition
-
-    def resolve(self, path, method, edition=None):
-        routes = self.editions[(self.active_edition() if edition is None else edition) - 1]
+    def resolve(self, path, method, snapshot=None):
+        routes, _ = snapshot if snapshot is not None else self.application.snapshot()
         if path in self.emulated:
             methods = self.emulated[path]["methods"]
             if method not in methods:
@@ -123,9 +128,10 @@ class SnapshotProfile:
             if method not in methods:
                 return self.error(405, methods)
             return b"", CIMultiDict({"Content-Type": "application/json", "Cache-Control": "no-store"}), 200
-        if path not in routes:
+        resource = routes.get(path, self.clone.get(path))
+        if resource is None:
             return self.error(404)
         if method not in ("GET", "HEAD"):
             return self.error(405, ("GET", "HEAD"))
-        body, headers = routes[path]
+        body, headers = resource
         return body, headers.copy(), 200

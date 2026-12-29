@@ -52,6 +52,37 @@ class ProfileTests(unittest.TestCase):
             state.unlink()
             self.assertEqual(profile.resolve("/", "GET")[0], b"first")
 
+    def test_clone_fallback_uses_only_visible_indexed_resources_within_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "page").write_bytes(b"page")
+            (root / "private-file").write_bytes(b"private")
+            keys = ("/status_404", "/asset", "/hidden", "/future")
+            metadata = {k: {"hash": "page", "headers": [{"Set-Cookie": "copied"}]} for k in keys}
+            second = root / "second"
+            second.mkdir()
+            (second / "page").write_bytes(b"next")
+            (second / "meta.json").write_text(json.dumps({"/future": {"hash": "page"}}))
+            manifest = root / "profile.json"
+            config = dict(type="snapshot-v1", routes={}, fallback="clone", hidden_routes=["/hidden"],
+                          not_found="/status_404", edition_file=str(root / "edition"),
+                          releases=[{"directory": "second", "routes": {"/future": "/future"}}],
+                          max_asset_bytes=12)
+            manifest.write_text(json.dumps(config))
+            profile = SnapshotProfile(manifest, metadata, root)
+            for path in ("/hidden", "/private-file", "/future", "/status_404"):
+                self.assertEqual(profile.resolve(path, "GET")[2], 404)
+            body, headers, status = profile.resolve("/asset", "HEAD")
+            self.assertEqual((body, status), (b"page", 200))
+            self.assertNotIn("Set-Cookie", headers)
+            self.assertEqual(profile.resolve("/asset", "POST")[2], 405)
+            (root / "edition").write_text("2")
+            self.assertEqual(profile.resolve("/future", "GET")[0], b"next")
+            config["max_asset_bytes"] = 11
+            manifest.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                SnapshotProfile(manifest, metadata, root)
+
     def test_session_route_enforces_declared_methods(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

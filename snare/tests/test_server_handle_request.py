@@ -149,14 +149,15 @@ class TestProfileTransactionFailure(unittest.TestCase):
             manifest = root / "profile.json"
             manifest.write_text(json.dumps({
                 "type": "snapshot-v1", "routes": {}, "not_found": "missing",
-                "session_start": "session-route",
-                "session_routes": {"/saved": {"handler": "saved-edition", "methods": ["POST", "DELETE"]}},
+                "session_start": "session-route", "fallback": "clone",
+                "session_routes": {"/saved": {"handler": "saved-edition", "methods": ["GET", "POST", "DELETE"]}},
             }))
             (root / "missing").write_text("missing")
             args = argparse.Namespace(full_page_path=str(root), no_dorks=True, tanner="localhost",
                                       slurp_enabled=False, server_header=None)
             with patch.dict(os.environ, SNARE_PROFILE=str(manifest)):
-                handler = HttpRequestHandler({"missing": {"hash": "missing"}}, args, b"test-sensor")
+                handler = HttpRequestHandler({key: {"hash": "missing"} for key in ("missing", "/asset", "/saved")},
+                                             args, b"test-sensor")
 
             async def offline(event, strict):
                 await asyncio.Future()
@@ -166,9 +167,9 @@ class TestProfileTransactionFailure(unittest.TestCase):
             transport = Mock()
             transport.get_extra_info.return_value = ("127.0.0.1", 12345)
 
-            async def request(method, cookie=None):
+            async def request(method, cookie=None, path="/saved"):
                 headers = {"Cookie": "sess_uuid=" + cookie} if cookie else {}
-                req = make_mocked_request(method, "/saved", headers=headers, transport=transport)
+                req = make_mocked_request(method, path, headers=headers, transport=transport)
                 return await handler.handle_request(req)
 
             try:
@@ -176,6 +177,18 @@ class TestProfileTransactionFailure(unittest.TestCase):
                     created = await request("POST")
                 self.assertEqual(created.status, 200)
                 visitor = created.cookies["sess_uuid"].value
+                with patch("snare.profile_events.time.time", return_value=110):
+                    asset = await request("GET", visitor, "/asset")
+                    self.assertEqual((asset.status, asset.body), (200, b"missing"))
+                    self.assertEqual(asset.cookies["sess_uuid"].value, visitor)
+                    denied = await request("PUT", visitor)
+                    self.assertEqual((denied.status, denied.headers["Allow"]), (405, "GET, POST, DELETE"))
+                    selection = await request("GET", visitor)
+                    self.assertEqual(json.loads(selection.body), {"saved_edition": 1})
+                events = [json.loads(payload) for payload, in db.execute("SELECT payload FROM pending ORDER BY sequence")]
+                self.assertEqual([e["status"] for e in events], [200, 200, 405, 200])
+                self.assertEqual({e["profile_visitor"] for e in events}, {visitor})
+                self.assertEqual(len({e["event_id"] for e in events}), 4)
                 # Fail the last write, after the visitor and saved selection have been updated.
                 db.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON pending
                               BEGIN SELECT RAISE(ABORT, 'outbox insert failed'); END""")
@@ -185,9 +198,12 @@ class TestProfileTransactionFailure(unittest.TestCase):
                         self.assertEqual(response.status, 503)
                         self.assertFalse(response.cookies)
                         self.assertNotIn("Set-Cookie", response.headers)
-                        self.assertEqual(db.execute("SELECT token, expires, saved_edition FROM visitors").fetchall(),
-                                         [(visitor, 100 + ProfileEvents.IDLE_SECONDS, 1)])
-                        self.assertEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 1)
+                        stored = db.execute("SELECT token, expires, app_state FROM visitors").fetchall()
+                        self.assertEqual(len(stored), 1)
+                        token, expiry, state = stored[0]
+                        self.assertEqual((token, expiry), (visitor, 110 + ProfileEvents.IDLE_SECONDS))
+                        self.assertEqual(json.loads(state), {"reading-list": {"saved_edition": 1}})
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 4)
             finally:
                 await handler.events.close()
 

@@ -1,5 +1,6 @@
 """Sensor-local visitor identities and durable delivery of passive profile events."""
 import asyncio
+import copy
 import json
 import logging
 import sqlite3
@@ -8,29 +9,22 @@ from uuid import uuid4
 
 import aiohttp
 
+from snare.profile_schema import initialize
+
 
 class ProfileEvents:
     IDLE_SECONDS = 75
+    MAX_STATE_BYTES = 4096
 
     def __init__(self, path, submit, session_start="first-request"):
         self.session_start = session_start
         self.db = sqlite3.connect(path)
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self.db.execute("CREATE TABLE IF NOT EXISTS visitors "
-                            "(token TEXT PRIMARY KEY, expires REAL, saved_edition INTEGER)")
-            columns = {row[1] for row in self.db.execute("PRAGMA table_info(visitors)")}
-            if "saved_edition" not in columns:
-                # Earlier tokens referred to reading lists held only in TANNER memory.
-                self.db.execute("ALTER TABLE visitors ADD COLUMN saved_edition INTEGER")
-                self.db.execute("DELETE FROM visitors")
-        self.db.execute("CREATE INDEX IF NOT EXISTS visitor_expiry ON visitors(expires)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS pending (sequence INTEGER PRIMARY KEY, payload TEXT)")
+        initialize(self.db)
         self.submit = submit
         self.ready = asyncio.Event()
         self.worker = asyncio.ensure_future(self.deliver())
 
-    def record(self, cookie, data, action=None):
+    def record(self, cookie, data, operation=None):
         """Renew one visitor and atomically commit the application decision and event."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -42,30 +36,37 @@ class ProfileEvents:
             visitor = None
             if cookie and self.db.execute("UPDATE visitors SET expires=? WHERE token=?", (expires, cookie)).rowcount:
                 visitor = cookie
-            elif action is not None or self.session_start == "first-request":
+            elif self.session_start == "first-request" or (operation and operation.starts_session):
                 visitor = str(uuid4())
                 self.db.execute("INSERT INTO visitors(token, expires) VALUES (?, ?)", (visitor, expires))
 
-            saved = None
+            body = None
             event = dict(data, profile_visitor=visitor, session_authority="snare",
                          observed_at=now, event_id=str(uuid4()))
             if visitor is None:
                 event["anonymous"] = True
-            if action == "saved-edition":
-                method = data["method"]
-                if method in ("POST", "DELETE"):
-                    value = data["publication_edition"] if method == "POST" else None
-                    self.db.execute("UPDATE visitors SET saved_edition=? WHERE token=?", (value, visitor))
-                saved = self.db.execute("SELECT saved_edition FROM visitors WHERE token=?", (visitor,)).fetchone()[0]
-                event.update(observed_action=action, saved_edition=saved)
-            elif visitor is not None and "selected_emulator" in data:
-                saved = self.db.execute("SELECT saved_edition FROM visitors WHERE token=?", (visitor,)).fetchone()[0]
-                event.update(saved_edition=saved)
-            elif action is not None:
-                raise ValueError("Unsupported profile action")
+            if operation is not None:
+                state = {}
+                if visitor is not None:
+                    raw, = self.db.execute("SELECT app_state FROM visitors WHERE token=?", (visitor,)).fetchone()
+                    state = json.loads(raw)
+                previous = state.get(operation.namespace, {})
+                local = copy.deepcopy(previous)
+                body = operation.apply(local, event)
+                if local != previous:
+                    if visitor is None:
+                        raise ValueError("Anonymous operations cannot persist visitor state")
+                    if local:
+                        state[operation.namespace] = local
+                    else:
+                        state.pop(operation.namespace, None)
+                    encoded = json.dumps(state, separators=(",", ":"), allow_nan=False)
+                    if len(encoded.encode("utf-8")) > self.MAX_STATE_BYTES:
+                        raise BufferError("Visitor state exceeds the size limit")
+                    self.db.execute("UPDATE visitors SET app_state=? WHERE token=?", (encoded, visitor))
             self.db.execute("INSERT INTO pending(payload) VALUES (?)", (json.dumps(event),))
         self.ready.set()
-        return visitor, saved
+        return visitor, body
 
     async def deliver(self):
         delay = 1
