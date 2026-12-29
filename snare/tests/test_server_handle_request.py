@@ -1,7 +1,10 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import asyncio
 import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import multidict
 import os
@@ -9,8 +12,10 @@ import aiohttp
 from aiohttp.http_parser import RawRequestMessage
 from aiohttp import HttpVersion
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 from yarl import URL
 from snare.server import HttpRequestHandler
+from snare.profile_events import ProfileEvents
 from snare.utils.asyncmock import AsyncMock
 from snare.utils.page_path_generator import generate_unique_path
 
@@ -136,3 +141,59 @@ class TestHandleRequest(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.main_page_path)
+
+
+class TestProfileTransactionFailure(unittest.TestCase):
+    def test_outbox_insert_failure_rolls_back_visitor_and_withholds_cookie(self):
+        async def scenario(root):
+            manifest = root / "profile.json"
+            manifest.write_text(json.dumps({
+                "type": "snapshot-v1", "routes": {}, "not_found": "missing",
+                "session_start": "session-route",
+                "session_routes": {"/saved": {"handler": "saved-edition", "methods": ["POST", "DELETE"]}},
+            }))
+            (root / "missing").write_text("missing")
+            args = argparse.Namespace(full_page_path=str(root), no_dorks=True, tanner="localhost",
+                                      slurp_enabled=False, server_header=None)
+            with patch.dict(os.environ, SNARE_PROFILE=str(manifest)):
+                handler = HttpRequestHandler({"missing": {"hash": "missing"}}, args, b"test-sensor")
+
+            async def offline(event, strict):
+                await asyncio.Future()
+
+            handler.events = ProfileEvents(":memory:", offline, session_start=handler.profile.session_start)
+            db = handler.events.db
+            transport = Mock()
+            transport.get_extra_info.return_value = ("127.0.0.1", 12345)
+
+            async def request(method, cookie=None):
+                headers = {"Cookie": "sess_uuid=" + cookie} if cookie else {}
+                req = make_mocked_request(method, "/saved", headers=headers, transport=transport)
+                return await handler.handle_request(req)
+
+            try:
+                with patch("snare.profile_events.time.time", return_value=100):
+                    created = await request("POST")
+                self.assertEqual(created.status, 200)
+                visitor = created.cookies["sess_uuid"].value
+                # Fail the last write, after the visitor and saved selection have been updated.
+                db.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON pending
+                              BEGIN SELECT RAISE(ABORT, 'outbox insert failed'); END""")
+                for method, cookie in [("POST", None), ("DELETE", visitor)]:
+                    with self.subTest(method=method), patch("snare.profile_events.time.time", return_value=130):
+                        response = await request(method, cookie)
+                        self.assertEqual(response.status, 503)
+                        self.assertFalse(response.cookies)
+                        self.assertNotIn("Set-Cookie", response.headers)
+                        self.assertEqual(db.execute("SELECT token, expires, saved_edition FROM visitors").fetchall(),
+                                         [(visitor, 100 + ProfileEvents.IDLE_SECONDS, 1)])
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM pending").fetchone()[0], 1)
+            finally:
+                await handler.events.close()
+
+        loop = asyncio.new_event_loop()
+        try:
+            with TemporaryDirectory() as directory:
+                loop.run_until_complete(scenario(Path(directory)))
+        finally:
+            loop.close()
