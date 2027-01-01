@@ -47,21 +47,22 @@ class HttpRequestHandler:
 
     async def handle_request(self, request):
         self.logger.info("Request path: {0}".format(request.path_qs))
-        prepared = edition = action = None
+        prepared = action = None
+        context = {}
         if self.profile:
             try:
-                edition = self.profile.active_edition()
-                prepared = self.profile.resolve(request.path, request.method, edition)
+                snapshot = self.profile.application.snapshot()
+                _, context = snapshot
+                prepared = self.profile.resolve(request.path, request.method, snapshot)
                 if prepared[2] == 200 and request.path in self.profile.actions:
                     action = self.profile.actions[request.path]["handler"]
             except (OSError, ValueError):
-                self.logger.exception("Cannot read publication state")
+                self.logger.exception("Cannot resolve application request")
                 prepared = self.profile.error(500)
         data = self.tanner_handler.create_data(request, prepared[2] if prepared else 200)
         if prepared:
             data["application_profile"] = "snapshot-v1"
-            if edition is not None:
-                data["publication_edition"] = edition
+            data.update(context)
         if request.method == "POST" and not prepared:
             post_data = await request.post()
             self.logger.info("POST data:")
@@ -76,20 +77,10 @@ class HttpRequestHandler:
         result_body = None
         if prepared and prepared[2] == 200 and request.path in self.profile.emulated:
             try:
-                decision = await self.tanner_handler.submit_data(data, strict=True, endpoint="decision")
                 route = self.profile.emulated[request.path]
-                if (not isinstance(decision, dict) or decision.get("handler") != route["handler"]
-                        or "emulator" not in decision
-                        or (decision["emulator"] is not None and decision["emulator"] not in route["emulators"])):
-                    raise ValueError("Invalid profiled decision")
-                result_body = decision.get("body")
-                if result_body is None and route["handler"] == "text-preview" and isinstance(decision.get("text"), str):
-                    # Support TANNER's original preview response during a rolling upgrade.
-                    result_body = {"text": decision["text"]}
-                if not isinstance(result_body, dict):
-                    raise ValueError("Expected a JSON object from the profiled handler")
+                result_body, emulator = await self.tanner_handler.profile_decision(data, route)
                 data["observed_action"] = route["handler"]
-                data["selected_emulator"] = decision["emulator"]
+                data["selected_emulator"] = emulator
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 result_body = None
                 prepared = self.profile.error(503)
@@ -98,14 +89,12 @@ class HttpRequestHandler:
         event_result = visitor = None
         try:
             if self.profile:
-                visitor, saved = self.events.record(request.cookies.get("sess_uuid"), data, action)
+                operation = self.profile.application.operation(action, result_body)
+                visitor, local_body = self.events.record(request.cookies.get("sess_uuid"), data, operation)
+                if local_body is not None:
+                    result_body = local_body
                 if result_body is not None:
-                    result_body.update(publication_edition=edition, saved_edition=saved)
-                    body = json.dumps(result_body).encode()
-                    prepared = body, prepared[1], 200
-                if action:
-                    body = json.dumps({"saved_edition": saved}).encode()
-                    prepared = body, prepared[1], 200
+                    prepared = json.dumps(result_body).encode(), prepared[1], 200
             else:
                 event_result = await self.tanner_handler.submit_data(data)
         except (sqlite3.Error, BufferError):
