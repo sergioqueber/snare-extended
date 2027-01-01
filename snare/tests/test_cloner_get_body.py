@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 import aiohttp
 import yarl
 import sys
@@ -32,26 +33,25 @@ class TestGetBody(unittest.TestCase):
         self.meta = None
         self.q_size = None
 
-        self.session = aiohttp.ClientSession
-        self.session.get = AsyncMock(
-            return_value=aiohttp.ClientResponse(
-                url=yarl.URL("http://www.example.com"),
-                method="GET",
-                writer=None,
-                continue100=1,
-                timer=None,
-                request_info=None,
-                traces=None,
-                loop=self.loop,
-                session=None,
-            )
+        self.response = aiohttp.ClientResponse(
+            url=yarl.URL("http://www.example.com"),
+            method="GET",
+            writer=None,
+            continue100=1,
+            timer=None,
+            request_info=None,
+            traces=None,
+            loop=self.loop,
+            session=None,
         )
+        self.session = Mock(spec=aiohttp.ClientSession)
+        self.session.get = AsyncMock(return_value=self.response)
 
     def test_get_body(self):
         self.content = b"""<html><body><a href="http://example.com/test"></a></body></html>"""
 
-        aiohttp.ClientResponse._headers = {"Content-Type": "text/html"}
-        aiohttp.ClientResponse.read = AsyncMock(return_value=self.content)
+        self.response._headers = {"Content-Type": "text/html"}
+        self.response.read = AsyncMock(return_value=self.content)
         self.filename, self.hashname = self.handler._make_filename(yarl.URL(self.root))
         self.expected_content = '<html><body><a href="/test"></a></body></html>'
 
@@ -85,12 +85,12 @@ class TestGetBody(unittest.TestCase):
         self.assertEqual(self.handler.meta, self.meta)
 
     def test_get_body_css_validate(self):
-        aiohttp.ClientResponse._headers = {"Content-Type": "text/css"}
+        self.response._headers = {"Content-Type": "text/css"}
 
         self.css_validate = "true"
         self.handler = Cloner(self.root, self.max_depth, self.css_validate)
         self.content = b""".banner { background: url("/example.png") }"""
-        aiohttp.ClientResponse.read = AsyncMock(return_value=self.content)
+        self.response.read = AsyncMock(return_value=self.content)
         self.expected_content = "http://example.com/example.png"
         self.return_size = 0
         self.meta = {
@@ -115,7 +115,7 @@ class TestGetBody(unittest.TestCase):
         self.assertEqual(self.meta, self.handler.meta)
 
     def test_get_body_css_validate_scheme(self):
-        aiohttp.ClientResponse._headers = {"Content-Type": "text/css"}
+        self.response._headers = {"Content-Type": "text/css"}
 
         self.css_validate = "true"
         self.return_size = 0
@@ -139,7 +139,7 @@ class TestGetBody(unittest.TestCase):
             self.q_size = self.handler.new_urls.qsize()
 
         for content in self.content:
-            aiohttp.ClientResponse.read = AsyncMock(return_value=content)
+            self.response.read = AsyncMock(return_value=content)
             self.loop.run_until_complete(test())
             self.assertEqual(self.return_size, self.q_size)
             self.assertEqual(self.handler.meta, self.meta)
