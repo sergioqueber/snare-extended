@@ -5,33 +5,41 @@ from pathlib import Path
 from multidict import CIMultiDict
 
 from snare.profile_applications import APPLICATIONS
+from snare.refresh import OriginRefresh
 
 
 class SnapshotProfile:
     def __init__(self, filename, metadata, directory):
         config = json.loads(Path(filename).read_text())
+        
         if config["type"] != "snapshot-v1":
             raise ValueError("Unsupported SNARE profile type")
         self.session_start = config.get("session_start", "first-request")
+        
         if self.session_start not in ("first-request", "session-route"):
             raise ValueError("Unsupported profile session_start policy")
         root = Path(directory).resolve()
         self.max_asset_bytes = config.get("max_asset_bytes", 32 * 1024 * 1024)
+        
         if type(self.max_asset_bytes) is not int or self.max_asset_bytes <= 0:
             raise ValueError("max_asset_bytes must be a positive integer")
         self.asset_bytes = 0
         self._assets = {}
         self.fallback = config.get("fallback", "not-found")
+        
         if self.fallback not in ("not-found", "clone"):
             raise ValueError("Unsupported profile fallback")
         application = config.get("application", "publication")
+        
         if application not in APPLICATIONS:
             raise ValueError("Unknown profile application")
+        
         if application == "static" and ("edition_file" in config or config.get("releases")):
             raise ValueError("Static application does not support publication releases")
         routes = self.prepare_routes(root, metadata, config["routes"])
         self.application = APPLICATIONS[application](config, Path(filename), routes, self.prepare_routes)
         self.actions = config.get("session_routes", {})
+        
         for path, spec in self.actions.items():
             if not self.public_path(path) or path in self.application.reserved:
                 raise ValueError("Invalid or conflicting session route: " + path)
@@ -39,7 +47,9 @@ class SnapshotProfile:
             if (spec["handler"] not in self.application.handlers or not isinstance(methods, list)
                     or not methods or not set(methods) <= self.application.handlers[spec["handler"]][0]):
                 raise ValueError("Unsupported session route configuration")
+        
         self.emulated = config.get("emulated_routes", {})
+        
         for path, spec in self.emulated.items():
             if (not self.public_path(path) or path in self.actions
                     or path in self.application.reserved
@@ -51,20 +61,33 @@ class SnapshotProfile:
                 if (not isinstance(values, list) or (key == "methods" and not values)
                         or any(not isinstance(v, str) or not v for v in values)):
                     raise ValueError("Invalid " + key + " for " + path)
+        
         errors = {404: config["not_found"]}
         errors.update({int(status): key for status, key in config.get("errors", {}).items()})
         self.errors = {status: self.asset(root, metadata, key) for status, key in errors.items()}
         hidden = config.get("hidden_routes", [])
+
         if not isinstance(hidden, list) or not all(self.public_path(path) for path in hidden):
             raise ValueError("Invalid hidden_routes")
+        
         declared = self.application.reserved | set(self.actions) | set(self.emulated)
+        
         if declared.intersection(hidden):
             raise ValueError("A hidden route cannot also be declared")
+        self.hidden = set(hidden) | set(errors.values()) | {"/status_404"}
         self.clone = {}
+
         if self.fallback == "clone":
             excluded = declared | set(hidden) | set(errors.values()) | {"/status_404"}
             self.clone = {path: self.asset(root, metadata, path) for path in metadata
                           if self.public_path(path) and path not in excluded}
+
+        if "refresh" in config and ("edition_file" in config or config.get("releases")):
+            raise ValueError("Choose automatic refresh or prepared releases")
+        self.refresh = OriginRefresh(config["refresh"], self) if "refresh" in config else None
+
+    def snapshot(self):
+        return self.refresh.view if self.refresh else self.application.snapshot()
 
     @staticmethod
     def public_path(path):
@@ -116,7 +139,7 @@ class SnapshotProfile:
         return body, headers
 
     def resolve(self, path, method, snapshot=None):
-        routes, _ = snapshot if snapshot is not None else self.application.snapshot()
+        routes, _ = snapshot if snapshot is not None else self.snapshot()
         if path in self.emulated:
             methods = self.emulated[path]["methods"]
             if method not in methods:
@@ -128,7 +151,9 @@ class SnapshotProfile:
             if method not in methods:
                 return self.error(405, methods)
             return b"", CIMultiDict({"Content-Type": "application/json", "Cache-Control": "no-store"}), 200
-        resource = routes.get(path, self.clone.get(path))
+        resource = routes.get(path)
+        if resource is None and not self.refresh:
+            resource = self.clone.get(path)
         if resource is None:
             return self.error(404)
         if method not in ("GET", "HEAD"):

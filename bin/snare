@@ -214,7 +214,10 @@ if __name__ == '__main__':
                 state_dir = os.path.join(base_path, 'profile-state')
                 nobody = pwd.getpwnam('nobody')
                 os.chown(state_dir, nobody.pw_uid, nobody.pw_gid)
-                os.chown(os.path.join(state_dir, 'events.sqlite'), nobody.pw_uid, nobody.pw_gid)
+                for filename in ('events.sqlite', 'refresh.sqlite'):
+                    path = os.path.join(state_dir, filename)
+                    if os.path.exists(path):
+                        os.chown(path, nobody.pw_uid, nobody.pw_gid)
             drop_privileges()
         loop.run_forever()
     except (KeyboardInterrupt, TypeError) as e:

@@ -1,0 +1,82 @@
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict
+
+from snare.refresh import OriginRefresh
+
+
+class RefreshTests(unittest.TestCase):
+    def test_interrupted_candidate_and_restart(self):
+        async def scenario(directory):
+            state = {"revision": "1", "broken": False}
+            requests = []
+
+            async def page(req):
+                version = state["revision"]
+                requests.append((req.path, req.headers.get("If-None-Match")))
+                headers = {"ETag": '"' + version + '"', "X-Revision": version}
+                if state["broken"] and req.path == "/notes":
+                    return web.Response(status=503, headers=headers)
+                if req.headers.get("If-None-Match") == headers["ETag"]:
+                    return web.Response(status=304, headers=headers)
+                return web.Response(body=version.encode(), headers=headers, content_type="text/plain")
+
+            app = web.Application()
+            app.router.add_get("/{tail:.*}", page)
+            origin = TestServer(app)
+            await origin.start_server()
+            config = dict(origin=str(origin.make_url("/")), resources={"/": "/", "/notes": "/notes"},
+                          version_header="X-Revision")
+
+            class Profile:
+                clone = {}
+                actions = emulated = {}
+                hidden = set()
+                asset_bytes = 2
+                max_asset_bytes = 20
+                public_path = staticmethod(lambda p: p.startswith("/"))
+
+                def snapshot(self):
+                    return {p: (b"1", CIMultiDict({"Content-Type": "text/plain"}))
+                            for p in config["resources"]}, {"publication_edition": 1}
+
+            profile = Profile()
+            profile.application = profile
+            refresh = OriginRefresh(config, profile)
+            refresh.restore(directory)
+            try:
+                async with aiohttp.ClientSession() as client:
+                    await refresh.poll(client)
+                    await refresh.poll(client)
+                    self.assertEqual(requests[-2:], [("/", '"1"'), ("/notes", '"1"')])
+                    state.update(revision="2", broken=True)
+                    with self.assertRaises(ValueError):
+                        await refresh.poll(client)
+                    self.assertEqual(refresh.view[0]["/"][0], b"1")
+                    self.assertEqual(refresh.generation, 1)
+                    state["broken"] = False
+                    await refresh.poll(client)
+                    self.assertEqual(refresh.view[0]["/notes"][0], b"2")
+                    self.assertEqual(refresh.view[1]["publication_edition"], 2)
+            finally:
+                refresh.db.close()
+                await origin.close()
+            restored = OriginRefresh(config, profile)
+            restored.restore(directory)
+            try:
+                self.assertEqual(restored.view, refresh.view)
+            finally:
+                restored.db.close()
+
+        loop = asyncio.new_event_loop()
+        try:
+            with TemporaryDirectory() as tmp:
+                loop.run_until_complete(scenario(Path(tmp)))
+        finally:
+            loop.close()

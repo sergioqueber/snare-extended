@@ -51,7 +51,7 @@ class HttpRequestHandler:
         context = {}
         if self.profile:
             try:
-                snapshot = self.profile.application.snapshot()
+                snapshot = self.profile.snapshot()
                 _, context = snapshot
                 prepared = self.profile.resolve(request.path, request.method, snapshot)
                 if prepared[2] == 200 and request.path in self.profile.actions:
@@ -146,8 +146,13 @@ class HttpRequestHandler:
             self.events = ProfileEvents(os.path.join(directory, "events.sqlite"), self.tanner_handler.submit_data,
                                         session_start=self.profile.session_start)
 
+            if self.profile.refresh:
+                self.profile.refresh.start(directory)
+
         async def close_client(app):
             if self.profile:
+                if self.profile.refresh:
+                    await self.profile.refresh.close()
                 await self.events.close()
             await self.tanner_handler.close()
 

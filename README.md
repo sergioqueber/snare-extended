@@ -137,3 +137,13 @@ Prepared resource bodies across editions and error pages share a configurable ma
 The publication manifest can declare an emulated_routes entry such as
 `"/release-notes/preview": {"handler": "text-preview", "emulators": ["xss"]}`.
 GET and HEAD on that path obtain a typed preview from extended TANNER's /decision endpoint. SNARE renders the result as JSON with the current publication and saved edition. Both services must load the same manifest. A decision failure returns 503 and is recorded as an observation.
+
+### Automatic origin refresh
+
+A snapshot-v1 profile can replace prepared releases with an optional `refresh` object.
+For example, `{"origin":"https://docs.example.org","interval_seconds":60,"resources":{"/":"/","/notes":"/notes"}}`
+checks two public pages after each polling interval. The keys are local routes and the values are source paths. Configure related assets explicitly. Only same-origin GETs are issued, with redirects disabled. The profile continues to own session and emulation routes. A configured optional route may be absent with a 404; any failed required fetch rejects the whole candidate.
+
+The worker uses ETag or Last-Modified validators when available and compares content when validators are absent. It keeps only public response bytes and Content-Type from the origin. A local SQLite transaction saves each accepted snapshot, then a single in-memory view swap exposes it to new requests. A process restart restores the last accepted snapshot for the same configuration and base resources. Session storage is independent. A publication application's edition counts observed content changes starting at one; it does not infer a publisher's version number from arbitrary HTML.
+
+Set `version_header` when the origin supplies a generation marker shared by all watched responses (including 304 and optional 404 responses). Mixed or missing markers reject the candidate. Without an origin marker, local activation remains atomic but an upstream change between two successful GETs can yield a mixed candidate. Snapshot bodies use the remaining prepared-resource budget per generation; the previous and candidate generations can coexist during an update. Refresh performs no origin I/O in request handlers.
