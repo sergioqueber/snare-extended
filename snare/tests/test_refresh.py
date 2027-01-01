@@ -28,7 +28,14 @@ class RefreshTests(unittest.TestCase):
                     return web.Response(status=304, headers=headers)
                 return web.Response(body=version.encode(), headers=headers, content_type="text/plain")
 
+            async def prepare_response(req, response):
+                # aiohttp 3.7 can add a default Content-Type while preparing a 304.
+                # Exercise an omitted header on the wire unless the fixture supplies it.
+                if response.status == 304 and "Content-Type" not in state.get("revalidation_headers", {}):
+                    response.headers.pop("Content-Type", None)
+
             app = web.Application()
+            app.on_response_prepare.append(prepare_response)
             app.router.add_get("/{tail:.*}", page)
             origin = TestServer(app)
             await origin.start_server()
@@ -56,6 +63,8 @@ class RefreshTests(unittest.TestCase):
                     await refresh.poll(client)
                     await refresh.poll(client)
                     self.assertEqual(requests[-2:], [("/", '"1"'), ("/notes", '"1"')])
+                    self.assertEqual(refresh.view[0]["/"][1]["Content-Type"], "text/plain")
+                    self.assertEqual(refresh.generation, 1)
                     state.update(revision="2", broken=True)
                     with self.assertRaises(ValueError):
                         await refresh.poll(client)
