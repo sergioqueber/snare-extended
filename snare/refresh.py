@@ -93,8 +93,11 @@ class OriginRefresh:
                     if not version:
                         raise ValueError("Missing origin generation header")
                     versions.add(version)
-                if response.status == 304 and previous:
-                    entry = previous
+                if response.status == 304 and previous and headers:
+                    body, mime, etag, modified, digest = previous
+                    entry = (body, response.headers.get("Content-Type", mime),
+                             response.headers.get("ETag", etag),
+                             response.headers.get("Last-Modified", modified), digest)
                 elif response.status == 404 and path in self.optional:
                     continue
                 elif response.status == 200:

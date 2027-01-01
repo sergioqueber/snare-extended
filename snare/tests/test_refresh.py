@@ -24,6 +24,7 @@ class RefreshTests(unittest.TestCase):
                 if state["broken"] and req.path == "/notes":
                     return web.Response(status=503, headers=headers)
                 if req.headers.get("If-None-Match") == headers["ETag"]:
+                    headers.update(state.get("revalidation_headers", {}))
                     return web.Response(status=304, headers=headers)
                 return web.Response(body=version.encode(), headers=headers, content_type="text/plain")
 
@@ -64,6 +65,20 @@ class RefreshTests(unittest.TestCase):
                     await refresh.poll(client)
                     self.assertEqual(refresh.view[0]["/notes"][0], b"2")
                     self.assertEqual(refresh.view[1]["publication_edition"], 2)
+
+                    modified = "Tue, 15 Nov 1994 12:45:26 GMT"
+                    state["revalidation_headers"] = {"Last-Modified": modified}
+                    await refresh.poll(client)
+                    self.assertEqual(refresh.entries["/"][3], modified)
+                    self.assertEqual(refresh.generation, 2)
+
+                    state["revalidation_headers"] = {"Content-Type": "text/html", "ETag": 'W/"2"'}
+                    await refresh.poll(client)
+                    body, headers = refresh.view[0]["/"]
+                    self.assertEqual(body, b"2")
+                    self.assertEqual(headers["Content-Type"], "text/html")
+                    self.assertEqual(refresh.entries["/"][3], modified)
+                    self.assertEqual(refresh.generation, 3)
             finally:
                 refresh.db.close()
                 await origin.close()
@@ -71,6 +86,8 @@ class RefreshTests(unittest.TestCase):
             restored.restore(directory)
             try:
                 self.assertEqual(restored.view, refresh.view)
+                self.assertEqual(restored.entries, refresh.entries)
+                self.assertEqual(restored.entries["/"][2], 'W/"2"')
             finally:
                 restored.db.close()
 
